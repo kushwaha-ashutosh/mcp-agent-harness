@@ -1,7 +1,17 @@
+from dataclasses import asdict, is_dataclass
 import json
+from typing import Any
 import psycopg
 
 DB_DSN = "postgresql://mcp_user:mcp_password@localhost:5433/mcp_harness"
+
+
+def _json_default(obj: Any) -> Any:
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return asdict(obj)
+    if hasattr(obj, "__dict__"):
+        return vars(obj)
+    return str(obj)
 
 
 class RunCheckpointer:
@@ -31,8 +41,8 @@ class RunCheckpointer:
                 (
                     run_id,
                     status,
-                    json.dumps(pending_tool) if pending_tool is not None else None,
-                    json.dumps(context or {}),
+                    json.dumps(pending_tool, default=_json_default) if pending_tool is not None else None,
+                    json.dumps(context or {}, default=_json_default),
                     decision,
                 ),
             )

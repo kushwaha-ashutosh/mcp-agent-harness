@@ -1,4 +1,6 @@
 import pytest
+
+from gateway.cli import main as cli_main
 from gateway.orchestrator import GatewayOrchestrator
 from gateway.router import SemanticToolRouter
 
@@ -34,3 +36,30 @@ def test_run_task_routes_and_executes_notes_tool():
     assert ckpt is not None
     assert len(ckpt["context"]["steps"]) == 1
     assert ckpt["context"]["steps"][0]["selected_tool"] == "search_notes"
+
+
+@pytest.mark.integration
+def test_run_task_live_sandbox_and_hitl_resume(capsys):
+    orch = GatewayOrchestrator()
+
+    allowed = orch.run_task(
+        run_id="run-task-sandbox-001",
+        query="compute 6 * 7",
+        tool_name="run_python",
+        arguments={"code": "print(6 * 7)"},
+    )
+    assert allowed["status"] == "COMPLETED"
+    assert "42" in str(allowed["output"])
+
+    paused = orch.run_task(
+        run_id="run-task-hitl-002",
+        query="write a summary file",
+        tool_name="run_python",
+        arguments={"code": "open('notes.txt', 'w').write('ok')"},
+    )
+    assert paused["status"] == "PENDING_APPROVAL"
+
+    rc = cli_main(["decide", "--run-id", "run-task-hitl-002", "--decision", "approve"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert '"status": "COMPLETED"' in captured.out
