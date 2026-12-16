@@ -29,13 +29,13 @@ def test_run_task_routes_and_executes_notes_tool():
     )
 
     assert res["status"] == "COMPLETED"
-    assert res["selected_tool"] == "search_notes"
+    assert res["selected_tool"] == "project_notes:search_notes"
     assert res["output"] is not None
 
     ckpt = orch.checkpointer.get_checkpoint("run-task-notes-001")
     assert ckpt is not None
     assert len(ckpt["context"]["steps"]) == 1
-    assert ckpt["context"]["steps"][0]["selected_tool"] == "search_notes"
+    assert ckpt["context"]["steps"][0]["selected_tool"] == "project_notes:search_notes"
 
 
 @pytest.mark.integration

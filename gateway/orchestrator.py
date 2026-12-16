@@ -1,11 +1,11 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from gateway.checkpointer import RunCheckpointer, utc_now_iso
 from gateway.policy_engine import PolicyDecision, PolicyEngine
-from gateway.router import SemanticToolRouter
+from gateway.router import SemanticToolRouter, format_qualified_tool_name
 from mcp_servers.notes_server import search_notes as _notes_tool
 from sandboxes.docker_gvisor_driver import HardenedSandbox
 
@@ -40,7 +40,9 @@ def _default_handlers() -> dict[str, ToolHandler]:
 
     return {
         "run_python": _run_python_handler,
+        "code_runner:run_python": _run_python_handler,
         "search_notes": _search_notes_handler,
+        "project_notes:search_notes": _search_notes_handler,
     }
 
 
@@ -59,11 +61,22 @@ class GatewayOrchestrator:
             dict(handlers) if handlers is not None else _default_handlers()
         )
 
-    def register_handler(self, tool_name: str, handler: ToolHandler) -> None:
-        self.handlers[tool_name] = handler
+    def register_handler(
+        self,
+        tool_name: str,
+        handler: ToolHandler,
+        server_name: str | None = None,
+    ) -> None:
+        key = format_qualified_tool_name(server_name, tool_name) if server_name else tool_name
+        self.handlers[key] = handler
 
-    def route_for_query(self, query: str, top_k: int = 2) -> list[dict]:
-        return self.router.route_tools(query=query, top_k=top_k)
+    def route_for_query(
+        self,
+        query: str,
+        top_k: int = 2,
+        server_names: Iterable[str] | None = None,
+    ) -> list[dict]:
+        return self.router.route_tools(query=query, top_k=top_k, server_names=server_names)
 
     def _replay_from_checkpoint(self, ckpt: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
         ctx = dict(ckpt.get("context") or {})
@@ -98,6 +111,7 @@ class GatewayOrchestrator:
         actor_id: str | None = None,
         role: str | None = None,
         idempotency_key: str | None = None,
+        server_names: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         ctx = dict(context or {})
         effective_key = idempotency_key or ctx.get("idempotency_key")
@@ -111,14 +125,23 @@ class GatewayOrchestrator:
             if existing_by_run and (existing_by_run.get("context") or {}).get("idempotency_key") == effective_key:
                 return self._replay_from_checkpoint(existing_by_run, effective_key)
 
-        routed = self.route_for_query(query=query, top_k=top_k)
-        selected_tool = tool_name or (routed[0]["tool_name"] if routed else None)
+        routed = self.route_for_query(query=query, top_k=top_k, server_names=server_names)
+        if tool_name:
+            selected_tool = tool_name
+        elif routed:
+            selected_tool = routed[0].get("qualified_name") or format_qualified_tool_name(
+                routed[0]["server_name"], routed[0]["tool_name"]
+            )
+        else:
+            selected_tool = None
+
         if not selected_tool:
             raise ValueError("No tool specified and no routed tools found in registry.")
 
+        bare_tool = selected_tool.split(":", 1)[1] if ":" in selected_tool else selected_tool
         if arguments is not None:
             resolved_args = dict(arguments)
-        elif selected_tool == "run_python":
+        elif bare_tool == "run_python":
             resolved_args = {"code": query}
         else:
             resolved_args = {"topic": query}
@@ -131,6 +154,10 @@ class GatewayOrchestrator:
         if effective_key:
             ctx["idempotency_key"] = effective_key
 
+        routed_names = [
+            t.get("qualified_name") or format_qualified_tool_name(t["server_name"], t["tool_name"])
+            for t in routed
+        ]
         steps = list(ctx.get("steps") or [])
         step_index = len(steps) + 1
         steps.append(
@@ -142,7 +169,7 @@ class GatewayOrchestrator:
                 "idempotency_key": effective_key,
                 "query": query,
                 "selected_tool": selected_tool,
-                "routed_tools": [t["tool_name"] for t in routed],
+                "routed_tools": routed_names,
             }
         )
         ctx["steps"] = steps
@@ -290,6 +317,9 @@ class GatewayOrchestrator:
 
     def _invoke_handler(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         handler = self.handlers.get(tool_name)
+        if handler is None and ":" in tool_name:
+            bare_name = tool_name.split(":", 1)[1]
+            handler = self.handlers.get(bare_name)
         if not handler:
             raise KeyError(f"No execution handler registered for tool '{tool_name}'")
         return handler(arguments)
