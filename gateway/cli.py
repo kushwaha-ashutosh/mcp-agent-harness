@@ -18,6 +18,8 @@ def cmd_run(args: argparse.Namespace, orch: GatewayOrchestrator) -> int:
         arguments=parsed_args,
         tool_name=args.tool,
         top_k=args.top_k,
+        actor_id=args.actor_id,
+        role=args.role,
     )
     _print_json(result)
     return 0
@@ -34,13 +36,18 @@ def cmd_status(args: argparse.Namespace, orch: GatewayOrchestrator) -> int:
 
 def cmd_decide(args: argparse.Namespace, orch: GatewayOrchestrator) -> int:
     approved = args.decision.lower() == "approve"
-    resolved = orch.checkpointer.resolve_approval(run_id=args.run_id, approved=approved)
+    resolved = orch.checkpointer.resolve_approval(
+        run_id=args.run_id,
+        approved=approved,
+        decided_by=args.decided_by,
+        reason=args.reason,
+    )
     if not resolved:
         print(f"No checkpoint found for run_id='{args.run_id}'", file=sys.stderr)
         return 1
 
     if approved:
-        resumed = orch.resume_run(args.run_id)
+        resumed = orch.resume_run(args.run_id, resumed_by=args.decided_by)
         _print_json({"checkpoint": resolved, "resume": resumed})
     else:
         _print_json({"checkpoint": resolved})
@@ -57,6 +64,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--tool", default=None, help="Explicit tool name override (e.g., run_python, search_notes)")
     run_p.add_argument("--args", default=None, help="JSON string of explicit tool arguments")
     run_p.add_argument("--top-k", type=int, default=2, help="Number of semantically routed tools to consider")
+    run_p.add_argument("--actor-id", default="cli-user", help="Caller identifier (user/service ID)")
+    run_p.add_argument("--role", default="engineer", help="Caller role (e.g., viewer, support, engineer, admin)")
 
     status_p = subparsers.add_parser("status", help="Inspect checkpoint state for a run")
     status_p.add_argument("--run-id", required=True, help="Run identifier to inspect")
@@ -69,6 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["approve", "reject"],
         help="Approval action for a PENDING_APPROVAL run",
     )
+    decide_p.add_argument("--decided-by", default="cli-operator", help="Operator approving or rejecting the run")
+    decide_p.add_argument("--reason", default=None, help="Optional reason for approval or rejection")
 
     return parser
 

@@ -3,7 +3,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from gateway.checkpointer import RunCheckpointer
+from gateway.checkpointer import RunCheckpointer, utc_now_iso
 from gateway.policy_engine import PolicyDecision, PolicyEngine
 from gateway.router import SemanticToolRouter
 from mcp_servers.notes_server import search_notes as _notes_tool
@@ -73,6 +73,8 @@ class GatewayOrchestrator:
         tool_name: str | None = None,
         top_k: int = 2,
         context: dict[str, Any] | None = None,
+        actor_id: str | None = None,
+        role: str | None = None,
     ) -> dict[str, Any]:
         routed = self.route_for_query(query=query, top_k=top_k)
         selected_tool = tool_name or (routed[0]["tool_name"] if routed else None)
@@ -87,11 +89,20 @@ class GatewayOrchestrator:
             resolved_args = {"topic": query}
 
         ctx = dict(context or {})
+        effective_actor = actor_id or ctx.get("actor_id") or "anonymous"
+        effective_role = role or ctx.get("role") or "engineer"
+        ctx["actor_id"] = effective_actor
+        ctx["role"] = effective_role
+        ctx.setdefault("created_at", utc_now_iso())
+
         steps = list(ctx.get("steps") or [])
         step_index = len(steps) + 1
         steps.append(
             {
                 "step": step_index,
+                "timestamp": utc_now_iso(),
+                "actor_id": effective_actor,
+                "role": effective_role,
                 "query": query,
                 "selected_tool": selected_tool,
                 "routed_tools": [t["tool_name"] for t in routed],
@@ -106,9 +117,13 @@ class GatewayOrchestrator:
             tool_name=selected_tool,
             arguments=resolved_args,
             context=ctx,
+            actor_id=effective_actor,
+            role=effective_role,
         )
         result["selected_tool"] = selected_tool
         result["routed_tools"] = routed
+        result["actor_id"] = effective_actor
+        result["role"] = effective_role
         return result
 
     def run_tool_step(
@@ -117,12 +132,26 @@ class GatewayOrchestrator:
         tool_name: str,
         arguments: dict[str, Any],
         context: dict[str, Any] | None = None,
+        actor_id: str | None = None,
+        role: str | None = None,
     ) -> dict[str, Any]:
         ctx = dict(context or {})
-        evaluation = self.policy.evaluate(tool_name=tool_name, arguments=arguments)
+        effective_actor = actor_id or ctx.get("actor_id") or "anonymous"
+        effective_role = role or ctx.get("role") or "engineer"
+        ctx["actor_id"] = effective_actor
+        ctx["role"] = effective_role
+        ctx.setdefault("created_at", utc_now_iso())
+
+        evaluation = self.policy.evaluate(
+            tool_name=tool_name,
+            arguments=arguments,
+            actor_id=effective_actor,
+            role=effective_role,
+        )
 
         if evaluation.decision == PolicyDecision.DENY:
             ctx["policy_reason"] = evaluation.reason
+            ctx["denied_at"] = utc_now_iso()
             self.checkpointer.save_checkpoint(
                 run_id=run_id,
                 status="DENIED",
@@ -139,6 +168,7 @@ class GatewayOrchestrator:
 
         if evaluation.decision == PolicyDecision.REQUIRE_APPROVAL:
             ctx["policy_reason"] = evaluation.reason
+            ctx["approval_requested_at"] = utc_now_iso()
             self.checkpointer.save_checkpoint(
                 run_id=run_id,
                 status="PENDING_APPROVAL",
@@ -154,6 +184,7 @@ class GatewayOrchestrator:
 
         output = self._invoke_handler(tool_name=tool_name, arguments=arguments)
         ctx["last_output"] = output
+        ctx["executed_at"] = utc_now_iso()
         self.checkpointer.save_checkpoint(
             run_id=run_id,
             status="COMPLETED",
@@ -168,7 +199,7 @@ class GatewayOrchestrator:
             "output": output,
         }
 
-    def resume_run(self, run_id: str) -> dict[str, Any]:
+    def resume_run(self, run_id: str, resumed_by: str | None = None) -> dict[str, Any]:
         ckpt = self.checkpointer.get_checkpoint(run_id)
         if not ckpt:
             raise ValueError(f"Checkpoint not found for run_id='{run_id}'")
@@ -178,7 +209,7 @@ class GatewayOrchestrator:
                 "run_id": run_id,
                 "status": ckpt["status"],
                 "reason": f"Run cannot resume while status is '{ckpt['status']}'.",
-                "output": ckpt["context"].get("last_output"),
+                "output": (ckpt.get("context") or {}).get("last_output"),
             }
 
         pending = ckpt.get("pending_tool") or {}
@@ -190,6 +221,9 @@ class GatewayOrchestrator:
         output = self._invoke_handler(tool_name=tool_name, arguments=arguments)
         ctx = dict(ckpt.get("context") or {})
         ctx["last_output"] = output
+        ctx["resumed_at"] = utc_now_iso()
+        if resumed_by:
+            ctx["resumed_by"] = resumed_by
 
         self.checkpointer.save_checkpoint(
             run_id=run_id,
