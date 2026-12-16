@@ -25,6 +25,16 @@ class RunCheckpointer:
     def __init__(self, dsn: str = DB_DSN):
         self.dsn = dsn
 
+    def _row_to_checkpoint(self, row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "run_id": row[0],
+            "status": row[1],
+            "pending_tool": row[2],
+            "context": row[3],
+            "decision": row[4],
+            "updated_at": row[5].isoformat(),
+        }
+
     def save_checkpoint(
         self,
         run_id: str,
@@ -32,11 +42,14 @@ class RunCheckpointer:
         pending_tool: dict | None = None,
         context: dict | None = None,
         decision: str | None = None,
+        idempotency_key: str | None = None,
     ) -> None:
         ctx = dict(context or {})
         now_iso = utc_now_iso()
         ctx.setdefault("created_at", now_iso)
         ctx["last_updated_at"] = now_iso
+        if idempotency_key:
+            ctx["idempotency_key"] = idempotency_key
         if status == "COMPLETED":
             ctx["completed_at"] = now_iso
 
@@ -76,14 +89,25 @@ class RunCheckpointer:
         if not row:
             return None
 
-        return {
-            "run_id": row[0],
-            "status": row[1],
-            "pending_tool": row[2],
-            "context": row[3],
-            "decision": row[4],
-            "updated_at": row[5].isoformat(),
-        }
+        return self._row_to_checkpoint(row)
+
+    def get_checkpoint_by_idempotency_key(self, idempotency_key: str) -> dict | None:
+        with psycopg.connect(self.dsn) as conn:
+            row = conn.execute(
+                """
+                SELECT run_id, status, pending_tool, context, decision, updated_at
+                FROM agent_checkpoints
+                WHERE context->>'idempotency_key' = %s
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (idempotency_key,),
+            ).fetchone()
+
+        if not row:
+            return None
+
+        return self._row_to_checkpoint(row)
 
     def resolve_approval(
         self,

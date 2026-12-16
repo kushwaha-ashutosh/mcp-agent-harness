@@ -20,6 +20,7 @@ def cmd_run(args: argparse.Namespace, orch: GatewayOrchestrator) -> int:
         top_k=args.top_k,
         actor_id=args.actor_id,
         role=args.role,
+        idempotency_key=args.idempotency_key,
     )
     _print_json(result)
     return 0
@@ -66,6 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--top-k", type=int, default=2, help="Number of semantically routed tools to consider")
     run_p.add_argument("--actor-id", default="cli-user", help="Caller identifier (user/service ID)")
     run_p.add_argument("--role", default="engineer", help="Caller role (e.g., viewer, support, engineer, admin)")
+    run_p.add_argument("--idempotency-key", default=None, help="Optional idempotency key to deduplicate retries")
 
     status_p = subparsers.add_parser("status", help="Inspect checkpoint state for a run")
     status_p.add_argument("--run-id", required=True, help="Run identifier to inspect")

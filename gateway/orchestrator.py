@@ -65,6 +65,28 @@ class GatewayOrchestrator:
     def route_for_query(self, query: str, top_k: int = 2) -> list[dict]:
         return self.router.route_tools(query=query, top_k=top_k)
 
+    def _replay_from_checkpoint(self, ckpt: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
+        ctx = dict(ckpt.get("context") or {})
+        steps = ctx.get("steps") or []
+        last_step = steps[-1] if steps else {}
+        routed_tools = ctx.get("routed_tools") or []
+        selected_tool = last_step.get("selected_tool") or (
+            ckpt.get("pending_tool") or {}
+        ).get("tool_name")
+
+        return {
+            "run_id": ckpt["run_id"],
+            "status": ckpt["status"],
+            "reason": ctx.get("policy_reason") or f"Idempotent replay for key '{idempotency_key}'.",
+            "output": ctx.get("last_output"),
+            "selected_tool": selected_tool,
+            "routed_tools": routed_tools,
+            "actor_id": ctx.get("actor_id", "anonymous"),
+            "role": ctx.get("role", "engineer"),
+            "idempotency_key": idempotency_key,
+            "idempotent_replay": True,
+        }
+
     def run_task(
         self,
         run_id: str,
@@ -75,7 +97,20 @@ class GatewayOrchestrator:
         context: dict[str, Any] | None = None,
         actor_id: str | None = None,
         role: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        ctx = dict(context or {})
+        effective_key = idempotency_key or ctx.get("idempotency_key")
+
+        if effective_key:
+            existing_by_key = self.checkpointer.get_checkpoint_by_idempotency_key(effective_key)
+            if existing_by_key:
+                return self._replay_from_checkpoint(existing_by_key, effective_key)
+
+            existing_by_run = self.checkpointer.get_checkpoint(run_id)
+            if existing_by_run and (existing_by_run.get("context") or {}).get("idempotency_key") == effective_key:
+                return self._replay_from_checkpoint(existing_by_run, effective_key)
+
         routed = self.route_for_query(query=query, top_k=top_k)
         selected_tool = tool_name or (routed[0]["tool_name"] if routed else None)
         if not selected_tool:
@@ -88,12 +123,13 @@ class GatewayOrchestrator:
         else:
             resolved_args = {"topic": query}
 
-        ctx = dict(context or {})
         effective_actor = actor_id or ctx.get("actor_id") or "anonymous"
         effective_role = role or ctx.get("role") or "engineer"
         ctx["actor_id"] = effective_actor
         ctx["role"] = effective_role
         ctx.setdefault("created_at", utc_now_iso())
+        if effective_key:
+            ctx["idempotency_key"] = effective_key
 
         steps = list(ctx.get("steps") or [])
         step_index = len(steps) + 1
@@ -103,6 +139,7 @@ class GatewayOrchestrator:
                 "timestamp": utc_now_iso(),
                 "actor_id": effective_actor,
                 "role": effective_role,
+                "idempotency_key": effective_key,
                 "query": query,
                 "selected_tool": selected_tool,
                 "routed_tools": [t["tool_name"] for t in routed],
@@ -119,11 +156,15 @@ class GatewayOrchestrator:
             context=ctx,
             actor_id=effective_actor,
             role=effective_role,
+            idempotency_key=effective_key,
         )
         result["selected_tool"] = selected_tool
         result["routed_tools"] = routed
         result["actor_id"] = effective_actor
         result["role"] = effective_role
+        if effective_key:
+            result["idempotency_key"] = effective_key
+            result["idempotent_replay"] = False
         return result
 
     def run_tool_step(
@@ -134,13 +175,17 @@ class GatewayOrchestrator:
         context: dict[str, Any] | None = None,
         actor_id: str | None = None,
         role: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ctx = dict(context or {})
         effective_actor = actor_id or ctx.get("actor_id") or "anonymous"
         effective_role = role or ctx.get("role") or "engineer"
+        effective_key = idempotency_key or ctx.get("idempotency_key")
         ctx["actor_id"] = effective_actor
         ctx["role"] = effective_role
         ctx.setdefault("created_at", utc_now_iso())
+        if effective_key:
+            ctx["idempotency_key"] = effective_key
 
         evaluation = self.policy.evaluate(
             tool_name=tool_name,
@@ -158,6 +203,7 @@ class GatewayOrchestrator:
                 pending_tool={"tool_name": tool_name, "arguments": arguments},
                 context=ctx,
                 decision="DENIED",
+                idempotency_key=effective_key,
             )
             return {
                 "run_id": run_id,
@@ -174,6 +220,7 @@ class GatewayOrchestrator:
                 status="PENDING_APPROVAL",
                 pending_tool={"tool_name": tool_name, "arguments": arguments},
                 context=ctx,
+                idempotency_key=effective_key,
             )
             return {
                 "run_id": run_id,
@@ -191,6 +238,7 @@ class GatewayOrchestrator:
             pending_tool=None,
             context=ctx,
             decision="ALLOW",
+            idempotency_key=effective_key,
         )
         return {
             "run_id": run_id,
@@ -231,6 +279,7 @@ class GatewayOrchestrator:
             pending_tool=None,
             context=ctx,
             decision=ckpt.get("decision") or "APPROVED",
+            idempotency_key=ctx.get("idempotency_key"),
         )
         return {
             "run_id": run_id,

@@ -29,7 +29,7 @@ class RunTaskRequest(BaseModel):
     context: dict[str, Any] | None = None
     actor_id: str = Field(default="api-user", min_length=1)
     role: str = Field(default="engineer", min_length=1)
-
+    idempotency_key: str | None = None
 
 class DecisionRequest(BaseModel):
     decision: str = Field(..., pattern="^(approve|reject)$")
@@ -55,6 +55,7 @@ def create_run(payload: RunTaskRequest) -> dict[str, Any]:
             context=payload.context,
             actor_id=payload.actor_id,
             role=payload.role,
+            idempotency_key=payload.idempotency_key,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
