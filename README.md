@@ -84,6 +84,36 @@ All **10/10** unit and integration tests validate:
 - **Policy & Checkpointing:** Enforces `ALLOW`, `REQUIRE_APPROVAL`, and `DENY` decisions and persists state across pause/resume cycles.
 - **Live Orchestration & CLI:** Executes end-to-end tasks, serializes `SandboxResult` objects cleanly, and resumes paused runs after CLI approval.
 
+## End-to-End LLM Agent Demo (Groq)
+
+`examples/groq_agent_demo.py` connects a live OpenAI-compatible LLM (`openai/gpt-oss-120b` via Groq) directly to `GatewayOrchestrator` to verify every safety layer end to end:
+
+1. **Scoped Semantic Routing:** Restricts tool discovery with `server_names=["code_runner", "project_notes"]` so unrelated or stale test tools in PostgreSQL are never exposed to the model.
+2. **RBAC Role Denial:** Attempts `code_runner:run_python` as `role="viewer"` and verifies the gateway returns `DENIED` before execution.
+3. **Human-in-the-Loop (HITL) Gate + Sandbox Isolation:** Triggers a file-write Python snippet (`open('output.txt', 'w')`) as `role="engineer"` that pauses at `PENDING_APPROVAL`. Supports both:
+   - **Decide later (default):** Leaves the checkpoint durably saved in PostgreSQL for inspection via CLI or `POST /runs/{run_id}/decide`.
+   - **Decide now (`--decide approve|reject`):** Resolves the checkpoint via `checkpointer.resolve_approval(...)`, appends the UTC `audit_trail` entry, and resumes approved runs inside the read-only Docker sandbox (`OSError: [Errno 30] Read-only file system`).
+4. **Idempotency Replay:** Submits the same `idempotency_key` twice and verifies the second call returns `idempotent_replay: True` under the original `run_id`.
+
+### Running the Demo
+
+```powershell
+# Install OpenAI-compatible client (if not already installed)
+.\.venv\Scripts\python.exe -m pip install openai
+
+# Set your Groq API key in the current session only (never commit keys)
+$env:GROQ_API_KEY = "gsk_your_key_here"
+$env:PYTHONPATH = "."
+
+# Option A: Leave PENDING_APPROVAL checkpoints in Postgres to decide later
+.\.venv\Scripts\python.exe examples\groq_agent_demo.py
+
+# Option B: Immediately approve and resume PENDING_APPROVAL runs
+.\.venv\Scripts\python.exe examples\groq_agent_demo.py --decide approve
+
+# Option C: Immediately reject PENDING_APPROVAL runs
+.\.venv\Scripts\python.exe examples\groq_agent_demo.py --decide reject
+
 ### 4. CLI Usage
 
 #### Run a Task
